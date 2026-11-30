@@ -1,0 +1,1926 @@
+<!DOCTYPE html>
+<html lang="bg">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Електронен Дневник "Отличник" — Облачна синхронизация</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <!-- Без външни SDK-та: използва стандартния браузърен fetch към JSONBin.io -->
+  <style>
+    body {
+      background-color: #0d1117;
+      color: #e6edf3;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: #161b22;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #30363d;
+      border-radius: 3px;
+    }
+  </style>
+</head>
+<body class="custom-scrollbar">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    // Списък от ученици: 12A1..12A12, 12B13..12B24, 11A1..11A10, 11B11..11B20 (уникални ID-та)
+    const INITIAL_STUDENTS = [
+      ...Array.from({ length: 12 }, (_, i) => ({
+        id: `12A-${i + 1}`,
+        name: `12A${i + 1}`,
+        class: '12'
+      })),
+      ...Array.from({ length: 12 }, (_, i) => ({
+        id: `12B-${i + 13}`,
+        name: `12B${i + 13}`,
+        class: '12'
+      })),
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `11A-${i + 1}`,
+        name: `11A${i + 1}`,
+        class: '11'
+      })),
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `11B-${i + 11}`,
+        name: `11B${i + 11}`,
+        class: '11'
+      }))
+    ];
+
+    const INITIAL_GRADES = [];
+    const INITIAL_HOMEWORKS = [];
+    const INITIAL_EXAMS = [];
+
+    const STORAGE_KEYS = {
+      students: 'otlichnik_v6_students',
+      grades: 'otlichnik_v6_grades',
+      homeworks: 'otlichnik_v6_homeworks',
+      exams: 'otlichnik_v6_exams',
+      teacherPin: 'otlichnik_v7_teacher_pin',
+      cloudConfig: 'otlichnik_v7_cloud_config'
+    };
+
+    // Помощна функция за прочитане на избран файл като Data URL (вкл. PDF)
+    function readFileAsDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        if (!file) {
+          resolve(null);
+          return;
+        }
+        const isPdf =
+          file.type === 'application/pdf' ||
+          file.name.toLowerCase().endsWith('.pdf');
+        if (!isPdf) {
+          reject(new Error('Моля, изберете валиден PDF документ (.pdf).'));
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          resolve({
+            name: file.name,
+            size: file.size,
+            dataUrl: reader.result
+          });
+        };
+        reader.onerror = () => reject(new Error('Грешка при четене на PDF файла.'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function formatFileSize(bytes) {
+      if (!bytes && bytes !== 0) return '';
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function isValidCloudConfig(cfg) {
+      return Boolean(
+        cfg &&
+          typeof cfg.masterKey === 'string' &&
+          cfg.masterKey.trim().length > 0 &&
+          typeof cfg.binId === 'string' &&
+          cfg.binId.trim().length > 0
+      );
+    }
+
+    function App() {
+      const [role, setRole] = React.useState('student');
+      const [activeTab, setActiveTab] = React.useState('grades');
+
+      const [students, setStudents] = React.useState(() => {
+        const saved = localStorage.getItem(STORAGE_KEYS.students);
+        return saved ? JSON.parse(saved) : INITIAL_STUDENTS;
+      });
+
+      const [grades, setGrades] = React.useState(() => {
+        const saved = localStorage.getItem(STORAGE_KEYS.grades);
+        return saved ? JSON.parse(saved) : INITIAL_GRADES;
+      });
+
+      const [homeworks, setHomeworks] = React.useState(() => {
+        const saved = localStorage.getItem(STORAGE_KEYS.homeworks);
+        return saved ? JSON.parse(saved) : INITIAL_HOMEWORKS;
+      });
+
+      const [exams, setExams] = React.useState(() => {
+        const saved = localStorage.getItem(STORAGE_KEYS.exams);
+        return saved ? JSON.parse(saved) : INITIAL_EXAMS;
+      });
+
+      const [teacherPin, setTeacherPin] = React.useState(() => {
+        const saved = localStorage.getItem(STORAGE_KEYS.teacherPin);
+        return saved || '1234';
+      });
+
+      const [cloudConfig, setCloudConfig] = React.useState(() => {
+        const saved = localStorage.getItem(STORAGE_KEYS.cloudConfig);
+        if (saved) {
+          try {
+            return JSON.parse(saved);
+          } catch (e) {
+            return { masterKey: '', binId: '' };
+          }
+        }
+        return { masterKey: '', binId: '' };
+      });
+
+      const [dbSettingsOpen, setDbSettingsOpen] = React.useState(false);
+      const [dbDraft, setDbDraft] = React.useState(cloudConfig);
+      const [creatingBin, setCreatingBin] = React.useState(false);
+      const [cloudStatus, setCloudStatus] = React.useState('Локален режим (не е свързана база)');
+      const [lastCloudSync, setLastCloudSync] = React.useState('');
+
+      const applyingRemoteRef = React.useRef(false);
+      const lastRemoteUpdatedAtRef = React.useRef(0);
+
+      const [currentStudentId, setCurrentStudentId] = React.useState(
+        INITIAL_STUDENTS[0]?.id || ''
+      );
+
+      // Модален прозорец за код при смяна на режим
+      const [pinModal, setPinModal] = React.useState({
+        open: false,
+        targetRole: null,
+        inputPin: '',
+        error: ''
+      });
+
+      // Смяна на PIN код от учител
+      const [pinChangeForm, setPinChangeForm] = React.useState({
+        open: false,
+        newPin: '',
+        confirmPin: '',
+        message: ''
+      });
+
+      // Форма за нова оценка
+      const [newGrade, setNewGrade] = React.useState({
+        studentId: INITIAL_STUDENTS[0]?.id || '',
+        subject: 'Български език и литература',
+        value: 6,
+        note: ''
+      });
+
+      // Форма за ново домашно + PDF файл от учител
+      const [newHw, setNewHw] = React.useState({
+        subject: 'Български език и литература',
+        title: '',
+        description: '',
+        dueDate: '',
+        pdfFile: null
+      });
+      const [hwFormKey, setHwFormKey] = React.useState(0);
+
+      // Предаване на домашно от ученик (текст и/или PDF)
+      const [hwSubmissionDrafts, setHwSubmissionDrafts] = React.useState({});
+
+      // Форма за ново контролно/тест с времетраене и PDF от учител
+      const [newExam, setNewExam] = React.useState({
+        title: '',
+        subject: 'Български език и литература',
+        durationMinutes: 15,
+        instructions: '',
+        pdfFile: null
+      });
+      const [examFormKey, setExamFormKey] = React.useState(0);
+
+      // Активно контролно при ученик (с таймер и предаване на PDF)
+      const [activeExam, setActiveExam] = React.useState(null);
+      const [timeLeft, setTimeLeft] = React.useState(0);
+      const [studentExamNote, setStudentExamNote] = React.useState('');
+      const [studentExamPdf, setStudentExamPdf] = React.useState(null);
+      const [examSubmitInputKey, setExamSubmitInputKey] = React.useState(0);
+
+      // Локален кеш в localStorage
+      React.useEffect(() => {
+        localStorage.setItem(STORAGE_KEYS.students, JSON.stringify(students));
+      }, [students]);
+
+      React.useEffect(() => {
+        localStorage.setItem(STORAGE_KEYS.grades, JSON.stringify(grades));
+      }, [grades]);
+
+      React.useEffect(() => {
+        localStorage.setItem(STORAGE_KEYS.homeworks, JSON.stringify(homeworks));
+      }, [homeworks]);
+
+      React.useEffect(() => {
+        localStorage.setItem(STORAGE_KEYS.exams, JSON.stringify(exams));
+      }, [exams]);
+
+      React.useEffect(() => {
+        localStorage.setItem(STORAGE_KEYS.teacherPin, teacherPin);
+      }, [teacherPin]);
+
+      const pullFromCloud = React.useCallback(async (cfg) => {
+        if (!isValidCloudConfig(cfg)) return;
+        const binId = cfg.binId.trim();
+        const masterKey = cfg.masterKey.trim();
+
+        const res = await fetch(`https://api.jsonbin.io/v3/b/${encodeURIComponent(binId)}/latest`, {
+          method: 'GET',
+          headers: {
+            'X-Master-Key': masterKey
+          }
+        });
+
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+
+        const data = await res.json();
+        const remote = data?.record;
+        if (!remote || typeof remote !== 'object') return;
+
+        const remoteTs = Number(remote.updatedAt || 0);
+        if (remoteTs > 0 && remoteTs <= lastRemoteUpdatedAtRef.current) {
+          return;
+        }
+        if (remoteTs > 0) {
+          lastRemoteUpdatedAtRef.current = remoteTs;
+        }
+
+        applyingRemoteRef.current = true;
+        if (Array.isArray(remote.students)) {
+          setStudents(remote.students);
+        }
+        if (Array.isArray(remote.grades)) {
+          setGrades(remote.grades);
+        }
+        if (Array.isArray(remote.homeworks)) {
+          setHomeworks(remote.homeworks);
+        }
+        if (Array.isArray(remote.exams)) {
+          setExams(remote.exams);
+        }
+        if (typeof remote.teacherPin === 'string' && remote.teacherPin.length > 0) {
+          setTeacherPin(remote.teacherPin);
+        }
+        setLastCloudSync(new Date().toLocaleTimeString('bg-BG'));
+        setCloudStatus('JSONBin: свързано');
+        setTimeout(() => {
+          applyingRemoteRef.current = false;
+        }, 0);
+      }, []);
+
+      // Първоначално теглене и периодично опресняване от JSONBin.io
+      React.useEffect(() => {
+        if (!isValidCloudConfig(cloudConfig)) {
+          setCloudStatus('Локален режим (не е свързана база)');
+          return;
+        }
+
+        let cancelled = false;
+        setCloudStatus('JSONBin: свързване...');
+
+        const runPoll = async () => {
+          if (cancelled) return;
+          try {
+            await pullFromCloud(cloudConfig);
+          } catch (err) {
+            if (!cancelled) {
+              console.error('JSONBin read error:', err);
+              setCloudStatus('JSONBin: грешка при четене (провери Key / Bin ID)');
+            }
+          }
+        };
+
+        runPoll();
+        const timer = setInterval(runPoll, 5000);
+
+        return () => {
+          cancelled = true;
+          clearInterval(timer);
+        };
+      }, [cloudConfig, pullFromCloud]);
+
+      // Запис на промените в JSONBin.io
+      const syncToCloud = React.useCallback(
+        async (nextPayload) => {
+          if (!isValidCloudConfig(cloudConfig) || applyingRemoteRef.current) return;
+          const binId = cloudConfig.binId.trim();
+          const masterKey = cloudConfig.masterKey.trim();
+          const ts = Date.now();
+          lastRemoteUpdatedAtRef.current = ts;
+
+          try {
+            const res = await fetch(`https://api.jsonbin.io/v3/b/${encodeURIComponent(binId)}`, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Master-Key': masterKey
+              },
+              body: JSON.stringify({
+                ...nextPayload,
+                updatedAt: ts
+              })
+            });
+
+            if (!res.ok) {
+              throw new Error(`HTTP ${res.status}`);
+            }
+
+            setLastCloudSync(new Date().toLocaleTimeString('bg-BG'));
+            setCloudStatus('JSONBin: синхронизирано');
+          } catch (err) {
+            console.error('JSONBin write error:', err);
+            setCloudStatus('JSONBin: грешка при запис');
+          }
+        },
+        [cloudConfig]
+      );
+
+      const commitStateChange = React.useCallback(
+        (partial) => {
+          const nextStudents = partial.students ?? students;
+          const nextGrades = partial.grades ?? grades;
+          const nextHomeworks = partial.homeworks ?? homeworks;
+          const nextExams = partial.exams ?? exams;
+          const nextPin = partial.teacherPin ?? teacherPin;
+
+          if (partial.students) setStudents(partial.students);
+          if (partial.grades) setGrades(partial.grades);
+          if (partial.homeworks) setHomeworks(partial.homeworks);
+          if (partial.exams) setExams(partial.exams);
+          if (partial.teacherPin) setTeacherPin(partial.teacherPin);
+
+          syncToCloud({
+            students: nextStudents,
+            grades: nextGrades,
+            homeworks: nextHomeworks,
+            exams: nextExams,
+            teacherPin: nextPin
+          });
+        },
+        [students, grades, homeworks, exams, teacherPin, syncToCloud]
+      );
+
+      const handleCreateNewBin = async () => {
+        const key = (dbDraft.masterKey || '').trim();
+        if (!key) {
+          alert('Първо въведи X-Master-Key от JSONBin.io.');
+          return;
+        }
+        setCreatingBin(true);
+        try {
+          const res = await fetch('https://api.jsonbin.io/v3/b', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Master-Key': key,
+              'X-Bin-Name': 'otlichnik-diary'
+            },
+            body: JSON.stringify({
+              students,
+              grades,
+              homeworks,
+              exams,
+              teacherPin,
+              updatedAt: Date.now()
+            })
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          const created = await res.json();
+          const newBinId = created?.metadata?.id;
+          if (!newBinId) {
+            throw new Error('Липсва ID на създадения Bin.');
+          }
+          const nextCfg = { masterKey: key, binId: newBinId };
+          setDbDraft(nextCfg);
+          localStorage.setItem(STORAGE_KEYS.cloudConfig, JSON.stringify(nextCfg));
+          lastRemoteUpdatedAtRef.current = Date.now();
+          setCloudConfig(nextCfg);
+          setLastCloudSync(new Date().toLocaleTimeString('bg-BG'));
+          setCloudStatus('JSONBin: създаден и свързан');
+          alert(`Създаден е нов Bin с ID: ${newBinId} и е свързан автоматично!`);
+        } catch (err) {
+          console.error(err);
+          alert('Неуспешно създаване на Bin. Провери X-Master-Key.');
+        } finally {
+          setCreatingBin(false);
+        }
+      };
+
+      const handleSaveDbConfig = (e) => {
+        e.preventDefault();
+        if (!isValidCloudConfig(dbDraft)) {
+          alert('Попълни X-Master-Key и Bin ID (или натисни „Създай нов Bin автоматично“).');
+          return;
+        }
+        const cleaned = {
+          masterKey: dbDraft.masterKey.trim(),
+          binId: dbDraft.binId.trim()
+        };
+        localStorage.setItem(STORAGE_KEYS.cloudConfig, JSON.stringify(cleaned));
+        lastRemoteUpdatedAtRef.current = 0;
+        setCloudConfig(cleaned);
+        setDbSettingsOpen(false);
+        alert('Връзката към JSONBin.io е запазена.');
+      };
+
+      const handleDisconnectDb = () => {
+        if (!confirm('Да бъде ли прекъсната връзката с външната база данни на това устройство?')) {
+          return;
+        }
+        localStorage.removeItem(STORAGE_KEYS.cloudConfig);
+        setCloudConfig({ masterKey: '', binId: '' });
+        setDbDraft({ masterKey: '', binId: '' });
+        lastRemoteUpdatedAtRef.current = 0;
+        setLastCloudSync('');
+        setCloudStatus('Локален режим (не е свързана база)');
+        setDbSettingsOpen(false);
+      };
+
+      // Заявка за смяна на режим
+      const requestRoleSwitch = (nextRole) => {
+        if (nextRole === role) return;
+        if (nextRole === 'student') {
+          setRole('student');
+          return;
+        }
+        setPinModal({
+          open: true,
+          targetRole: nextRole,
+          inputPin: '',
+          error: ''
+        });
+      };
+
+      const confirmRoleSwitch = (e) => {
+        e.preventDefault();
+        if (pinModal.inputPin === teacherPin) {
+          const next = pinModal.targetRole;
+          setRole(next);
+          if (next === 'teacher') {
+            setActiveExam(null);
+          }
+          setPinModal({ open: false, targetRole: null, inputPin: '', error: '' });
+        } else {
+          setPinModal((prev) => ({
+            ...prev,
+            error: 'Грешен код за достъп!'
+          }));
+        }
+      };
+
+      const handleSaveNewPin = (e) => {
+        e.preventDefault();
+        if (pinChangeForm.newPin.trim().length < 4) {
+          setPinChangeForm((prev) => ({
+            ...prev,
+            message: 'Кодът трябва да бъде поне 4 символа.'
+          }));
+          return;
+        }
+        if (pinChangeForm.newPin !== pinChangeForm.confirmPin) {
+          setPinChangeForm((prev) => ({
+            ...prev,
+            message: 'Кодовете не съвпадат.'
+          }));
+          return;
+        }
+        const updatedPin = pinChangeForm.newPin.trim();
+        commitStateChange({ teacherPin: updatedPin });
+        setPinChangeForm({
+          open: false,
+          newPin: '',
+          confirmPin: '',
+          message: ''
+        });
+        alert('Кодът за достъп е обновен успешно.');
+      };
+
+      // Оценки: добавяне и изтриване
+      const handleAddGrade = (e) => {
+        e.preventDefault();
+        if (!newGrade.studentId) return;
+        const entry = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          studentId: newGrade.studentId,
+          subject: newGrade.subject.trim() || 'Български език и литература',
+          value: Number(newGrade.value),
+          note: newGrade.note.trim() || 'Текуща оценка',
+          date: new Date().toISOString().split('T')[0]
+        };
+        commitStateChange({ grades: [...grades, entry] });
+        setNewGrade((prev) => ({ ...prev, note: '' }));
+      };
+
+      const handleDeleteGrade = (gradeId) => {
+        if (!confirm('Сигурни ли сте, че искате да изтриете тази оценка?')) return;
+        commitStateChange({ grades: grades.filter((g) => g.id !== gradeId) });
+      };
+
+      // Домашни: качване на PDF от учител
+      const handleNewHwPdfChange = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) {
+          setNewHw((prev) => ({ ...prev, pdfFile: null }));
+          return;
+        }
+        try {
+          const pdfData = await readFileAsDataUrl(file);
+          setNewHw((prev) => ({ ...prev, pdfFile: pdfData }));
+        } catch (err) {
+          alert(err.message);
+          e.target.value = '';
+        }
+      };
+
+      const handleAddHomework = (e) => {
+        e.preventDefault();
+        const entry = {
+          id: `hw-${Date.now()}`,
+          subject: newHw.subject.trim() || 'Български език и литература',
+          title: newHw.title.trim(),
+          description: newHw.description.trim(),
+          dueDate: newHw.dueDate,
+          pdfFile: newHw.pdfFile || null,
+          submissions: {}
+        };
+        commitStateChange({ homeworks: [...homeworks, entry] });
+        setNewHw({
+          subject: newHw.subject,
+          title: '',
+          description: '',
+          dueDate: '',
+          pdfFile: null
+        });
+        setHwFormKey((k) => k + 1);
+      };
+
+      const handleDeleteHomework = (hwId) => {
+        if (!confirm('Да бъде ли изтрито това домашно?')) return;
+        commitStateChange({ homeworks: homeworks.filter((h) => h.id !== hwId) });
+      };
+
+      // Ученик: избор на PDF за домашно
+      const handleStudentHwPdfChange = async (hwId, e) => {
+        const file = e.target.files?.[0];
+        if (!file) {
+          setHwSubmissionDrafts((prev) => ({
+            ...prev,
+            [hwId]: { ...(prev[hwId] || {}), pdfFile: null }
+          }));
+          return;
+        }
+        try {
+          const pdfData = await readFileAsDataUrl(file);
+          setHwSubmissionDrafts((prev) => ({
+            ...prev,
+            [hwId]: { ...(prev[hwId] || {}), pdfFile: pdfData }
+          }));
+        } catch (err) {
+          alert(err.message);
+          e.target.value = '';
+        }
+      };
+
+      const handleSubmitHomework = (hwId) => {
+        const draft = hwSubmissionDrafts[hwId] || {};
+        const text = (draft.text || '').trim();
+        const pdfFile = draft.pdfFile || null;
+
+        if (!text && !pdfFile) {
+          alert('Въведете отговор или прикачете PDF файл преди предаване.');
+          return;
+        }
+
+        const updatedHomeworks = homeworks.map((h) => {
+          if (h.id !== hwId) return h;
+          return {
+            ...h,
+            submissions: {
+              ...(h.submissions || {}),
+              [currentStudentId]: {
+                text,
+                pdfFile,
+                submittedAt: new Date().toLocaleString('bg-BG')
+              }
+            }
+          };
+        });
+
+        commitStateChange({ homeworks: updatedHomeworks });
+        setHwSubmissionDrafts((prev) => ({
+          ...prev,
+          [hwId]: { text: '', pdfFile: null }
+        }));
+        alert('Домашното е предадено успешно!');
+      };
+
+      // Контролни/тестове: учител прикачва PDF и задава времетраене
+      const handleNewExamPdfChange = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) {
+          setNewExam((prev) => ({ ...prev, pdfFile: null }));
+          return;
+        }
+        try {
+          const pdfData = await readFileAsDataUrl(file);
+          setNewExam((prev) => ({ ...prev, pdfFile: pdfData }));
+        } catch (err) {
+          alert(err.message);
+          e.target.value = '';
+        }
+      };
+
+      const handleAddExam = (e) => {
+        e.preventDefault();
+        const minutes = Math.max(1, Number(newExam.durationMinutes) || 15);
+        const entry = {
+          id: `ex-${Date.now()}`,
+          title: newExam.title.trim(),
+          subject: newExam.subject.trim() || 'Български език и литература',
+          durationMinutes: minutes,
+          instructions: newExam.instructions.trim(),
+          pdfFile: newExam.pdfFile || null,
+          submissions: {}
+        };
+        commitStateChange({ exams: [...exams, entry] });
+        setNewExam({
+          title: '',
+          subject: newExam.subject,
+          durationMinutes: 15,
+          instructions: '',
+          pdfFile: null
+        });
+        setExamFormKey((k) => k + 1);
+      };
+
+      const handleDeleteExam = (examId) => {
+        if (!confirm('Да бъде ли изтрито това контролно/тест?')) return;
+        commitStateChange({ exams: exams.filter((ex) => ex.id !== examId) });
+      };
+
+      // Ученик: стартиране на контролно с таймер
+      const startExam = (exam) => {
+        setActiveExam(exam);
+        setTimeLeft(Math.max(1, Number(exam.durationMinutes) || 15) * 60);
+        setStudentExamNote('');
+        setStudentExamPdf(null);
+        setExamSubmitInputKey((k) => k + 1);
+      };
+
+      const handleStudentExamPdfChange = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) {
+          setStudentExamPdf(null);
+          return;
+        }
+        try {
+          const pdfData = await readFileAsDataUrl(file);
+          setStudentExamPdf(pdfData);
+        } catch (err) {
+          alert(err.message);
+          e.target.value = '';
+        }
+      };
+
+      const finishExamRef = React.useRef(null);
+
+      const finalizeExamSubmission = React.useCallback(
+        (autoExpired = false) => {
+          if (!activeExam) return;
+
+          const submissionRecord = {
+            note: studentExamNote.trim(),
+            pdfFile: studentExamPdf || null,
+            submittedAt: new Date().toLocaleString('bg-BG'),
+            autoSubmitted: autoExpired
+          };
+
+          const updatedExams = exams.map((ex) => {
+            if (ex.id !== activeExam.id) return ex;
+            return {
+              ...ex,
+              submissions: {
+                ...(ex.submissions || {}),
+                [currentStudentId]: submissionRecord
+              }
+            };
+          });
+
+          commitStateChange({ exams: updatedExams });
+          setActiveExam(null);
+          setTimeLeft(0);
+          setStudentExamNote('');
+          setStudentExamPdf(null);
+
+          if (autoExpired) {
+            alert('Времето за контролното изтече! Работата беше предадена автоматично.');
+          } else {
+            alert('Контролното е предадено успешно!');
+          }
+        },
+        [activeExam, currentStudentId, studentExamNote, studentExamPdf, exams, commitStateChange]
+      );
+
+      React.useEffect(() => {
+        finishExamRef.current = finalizeExamSubmission;
+      }, [finalizeExamSubmission]);
+
+      React.useEffect(() => {
+        if (!activeExam) return;
+        const interval = setInterval(() => {
+          setTimeLeft((prev) => {
+            if (prev <= 1) {
+              clearInterval(interval);
+              setTimeout(() => {
+                if (finishExamRef.current) finishExamRef.current(true);
+              }, 0);
+              return 0;
+            }
+            return prev - 1;
+          });
+        }, 1000);
+        return () => clearInterval(interval);
+      }, [activeExam]);
+
+      const clearAllData = () => {
+        if (
+          !confirm(
+            'Това ще изтрие всички въведени оценки, домашни, контролни и прикачения PDF архив (включително в свързаната база данни). Продължавате ли?'
+          )
+        ) {
+          return;
+        }
+        setActiveExam(null);
+        localStorage.removeItem(STORAGE_KEYS.grades);
+        localStorage.removeItem(STORAGE_KEYS.homeworks);
+        localStorage.removeItem(STORAGE_KEYS.exams);
+        commitStateChange({
+          grades: [],
+          homeworks: [],
+          exams: []
+        });
+      };
+
+      const currentStudent = students.find((s) => s.id === currentStudentId);
+
+      const formatTimer = (seconds) => {
+        const mins = Math.floor(seconds / 60);
+        const secs = seconds % 60;
+        return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+      };
+
+      return (
+        <div className="min-h-screen flex flex-col">
+          {/* Модален прозорец за код при смяна на роля */}
+          {pinModal.open && (
+            <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+              <form
+                onSubmit={confirmRoleSwitch}
+                className="bg-[#161b22] border border-[#30363d] rounded-xl p-6 max-w-sm w-full space-y-4 shadow-2xl"
+              >
+                <div>
+                  <h2 className="text-lg font-bold text-white">
+                    Въведете код за смяна на режим
+                  </h2>
+                  <p className="text-xs text-gray-400 mt-1">
+                    Преминаване към режим:{' '}
+                    <span className="text-[#e57373] font-semibold">
+                      {pinModal.targetRole === 'teacher' ? 'Учител' : 'Ученик'}
+                    </span>
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">Код за достъп</label>
+                  <input
+                    type="password"
+                    autoFocus
+                    value={pinModal.inputPin}
+                    onChange={(e) =>
+                      setPinModal((prev) => ({
+                        ...prev,
+                        inputPin: e.target.value,
+                        error: ''
+                      }))
+                    }
+                    placeholder="Въведете код..."
+                    className="w-full bg-[#21262d] border border-[#30363d] rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-[#e57373]"
+                    required
+                  />
+                  {pinModal.error && (
+                    <p className="text-xs text-rose-400 mt-1">{pinModal.error}</p>
+                  )}
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPinModal({ open: false, targetRole: null, inputPin: '', error: '' })
+                    }
+                    className="px-4 py-2 rounded-lg text-xs font-medium bg-[#21262d] text-gray-300 hover:text-white border border-[#30363d]"
+                  >
+                    Отказ
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#8b263e] hover:bg-[#a8324e] text-white"
+                  >
+                    Потвърди
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* Header */}
+          <header className="bg-[#161b22] border-b border-[#30363d] px-6 py-4 flex flex-wrap justify-between items-center gap-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-2xl font-bold tracking-wider text-[#e57373]">ОТЛИЧНИК</span>
+              <span className="text-xs bg-[#21262d] border border-[#30363d] text-gray-200 px-2.5 py-1 rounded font-mono">
+                {cloudStatus}
+                {lastCloudSync ? ` • ${lastCloudSync}` : ''}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex bg-[#21262d] rounded-lg p-1 border border-[#30363d]">
+                <button
+                  type="button"
+                  onClick={() => requestRoleSwitch('teacher')}
+                  className={`px-4 py-1.5 rounded-md text-sm font-medium transition ${
+                    role === 'teacher'
+                      ? 'bg-[#8b263e] text-white'
+                      : 'text-gray-400 hover:text-white'
+                  }`}
+                >
+                  Учител
+                </button>
+                <button
+                  type="button"
+                  onClick={() => requestRoleSwitch('student')}
+                  className={`px-4 py-1.5 rounded-md text-sm font-medium transition ${
+                    role === 'student'
+                      ? 'bg-[#8b263e] text-white'
+                      : 'text-gray-400 hover:text-white'
+                  }`}
+                >
+                  Ученик
+                </button>
+              </div>
+
+              {role === 'student' && (
+                <select
+                  value={currentStudentId}
+                  onChange={(e) => setCurrentStudentId(e.target.value)}
+                  className="bg-[#21262d] border border-[#30363d] text-sm text-white px-3 py-1.5 rounded-lg outline-none"
+                >
+                  {students.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.class} клас)
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {role === 'teacher' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDbDraft(cloudConfig);
+                      setDbSettingsOpen(true);
+                    }}
+                    className="text-xs text-[#e57373] hover:text-white bg-[#21262d] border border-[#30363d] px-3 py-1.5 rounded-md transition font-medium"
+                  >
+                    База данни (JSONBin)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPinChangeForm((prev) => ({
+                        ...prev,
+                        open: !prev.open,
+                        message: ''
+                      }))
+                    }
+                    className="text-xs text-gray-300 hover:text-white bg-[#21262d] border border-[#30363d] px-3 py-1.5 rounded-md transition"
+                  >
+                    Смени код
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearAllData}
+                    className="text-xs text-gray-400 hover:text-rose-400 border border-[#30363d] px-3 py-1.5 rounded-md transition"
+                  >
+                    Изчисти всички данни
+                  </button>
+                </>
+              )}
+            </div>
+          </header>
+
+          {/* Модален прозорец за настройка на външна база данни (JSONBin.io) */}
+          {role === 'teacher' && dbSettingsOpen && (
+            <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+              <form
+                onSubmit={handleSaveDbConfig}
+                className="bg-[#161b22] border border-[#30363d] rounded-xl p-6 max-w-2xl w-full space-y-4 shadow-2xl"
+              >
+                <div className="flex flex-wrap justify-between items-center gap-2">
+                  <div>
+                    <h3 className="text-base font-bold text-white">
+                      Външна база данни (JSONBin.io)
+                    </h3>
+                    <p className="text-xs text-gray-400">
+                      Въведи своя X-Master-Key и вече съществуващ Bin ID или натисни „Създай нов Bin автоматично“.
+                    </p>
+                  </div>
+                  {isValidCloudConfig(cloudConfig) && (
+                    <button
+                      type="button"
+                      onClick={handleDisconnectDb}
+                      className="text-xs text-rose-400 hover:underline"
+                    >
+                      Прекъсни връзката
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-gray-400 mb-1">X-Master-Key *</label>
+                    <input
+                      type="password"
+                      value={dbDraft.masterKey || ''}
+                      onChange={(e) => setDbDraft((p) => ({ ...p, masterKey: e.target.value }))}
+                      placeholder="$2a$10$..."
+                      className="w-full bg-[#21262d] border border-[#30363d] rounded-lg px-3 py-2 text-xs text-white outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-gray-400 mb-1">Bin ID *</label>
+                    <input
+                      type="text"
+                      value={dbDraft.binId || ''}
+                      onChange={(e) => setDbDraft((p) => ({ ...p, binId: e.target.value }))}
+                      placeholder="напр. 674a1b2c..."
+                      className="w-full bg-[#21262d] border border-[#30363d] rounded-lg px-3 py-2 text-xs text-white outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap justify-between items-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={creatingBin}
+                    onClick={handleCreateNewBin}
+                    className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#21262d] hover:bg-[#30363d] text-emerald-300 border border-emerald-800/60 disabled:opacity-50"
+                  >
+                    {creatingBin ? 'Създаване на Bin...' : '+ Създай нов Bin автоматично'}
+                  </button>
+
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDbSettingsOpen(false)}
+                      className="px-4 py-2 rounded-lg text-xs bg-[#21262d] text-gray-300 border border-[#30363d]"
+                    >
+                      Затвори
+                    </button>
+                    <button
+                      type="submit"
+                      className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#8b263e] hover:bg-[#a8324e] text-white"
+                    >
+                      Запази и свържи базата
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* Панел за смяна на код от учител */}
+          {role === 'teacher' && pinChangeForm.open && (
+            <div className="bg-[#161b22] border-b border-[#30363d] px-6 py-4">
+              <form
+                onSubmit={handleSaveNewPin}
+                className="max-w-6xl mx-auto flex flex-wrap items-end gap-4"
+              >
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">Нов код (мин. 4 знака)</label>
+                  <input
+                    type="password"
+                    value={pinChangeForm.newPin}
+                    onChange={(e) =>
+                      setPinChangeForm((prev) => ({ ...prev, newPin: e.target.value }))
+                    }
+                    className="bg-[#21262d] border border-[#30363d] rounded-lg px-3 py-1.5 text-sm text-white outline-none"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">Повтори новия код</label>
+                  <input
+                    type="password"
+                    value={pinChangeForm.confirmPin}
+                    onChange={(e) =>
+                      setPinChangeForm((prev) => ({ ...prev, confirmPin: e.target.value }))
+                    }
+                    className="bg-[#21262d] border border-[#30363d] rounded-lg px-3 py-1.5 text-sm text-white outline-none"
+                    required
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="bg-[#8b263e] hover:bg-[#a8324e] text-white text-xs font-semibold px-4 py-2 rounded-lg"
+                >
+                  Запази код
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPinChangeForm({ open: false, newPin: '', confirmPin: '', message: '' })
+                  }
+                  className="text-xs text-gray-400 hover:text-white px-2 py-2"
+                >
+                  Затвори
+                </button>
+                {pinChangeForm.message && (
+                  <span className="text-xs text-rose-400">{pinChangeForm.message}</span>
+                )}
+              </form>
+            </div>
+          )}
+
+          {/* Navigation */}
+          <nav className="bg-[#161b22]/60 border-b border-[#30363d] px-6 py-2 flex gap-4 overflow-x-auto">
+            {[
+              { id: 'grades', label: 'Дневник & Оценки' },
+              { id: 'homeworks', label: 'Домашни работи' },
+              { id: 'exams', label: 'Контролни & Тестове' }
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`px-4 py-2 text-sm font-medium border-b-2 transition whitespace-nowrap ${
+                  activeTab === tab.id
+                    ? 'border-[#e57373] text-[#e57373]'
+                    : 'border-transparent text-gray-400 hover:text-gray-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </nav>
+
+          {/* Main Content */}
+          <main className="flex-1 p-6 max-w-6xl w-full mx-auto">
+            {/* ОЦЕНКИ */}
+            {activeTab === 'grades' && (
+              <div className="space-y-6">
+                {role === 'teacher' && (
+                  <form
+                    onSubmit={handleAddGrade}
+                    className="bg-[#161b22] border border-[#30363d] p-5 rounded-xl flex flex-wrap gap-4 items-end"
+                  >
+                    <div>
+                      <label className="block text-xs text-gray-400 mb-1">Ученик</label>
+                      <select
+                        value={newGrade.studentId}
+                        onChange={(e) =>
+                          setNewGrade((prev) => ({ ...prev, studentId: e.target.value }))
+                        }
+                        className="bg-[#21262d] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white"
+                      >
+                        {students.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name} ({s.class} клас)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs text-gray-400 mb-1">Предмет</label>
+                      <input
+                        type="text"
+                        value={newGrade.subject}
+                        onChange={(e) =>
+                          setNewGrade((prev) => ({ ...prev, subject: e.target.value }))
+                        }
+                        className="bg-[#21262d] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white w-64"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs text-gray-400 mb-1">Оценка</label>
+                      <select
+                        value={newGrade.value}
+                        onChange={(e) =>
+                          setNewGrade((prev) => ({ ...prev, value: e.target.value }))
+                        }
+                        className="bg-[#21262d] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white"
+                      >
+                        {[6, 5, 4, 3, 2].map((v) => (
+                          <option key={v} value={v}>
+                            {v}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="flex-1 min-w-[200px]">
+                      <label className="block text-xs text-gray-400 mb-1">Бележка / Повод</label>
+                      <input
+                        type="text"
+                        placeholder="напр. Контролно върху Вазов"
+                        value={newGrade.note}
+                        onChange={(e) =>
+                          setNewGrade((prev) => ({ ...prev, note: e.target.value }))
+                        }
+                        className="w-full bg-[#21262d] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="bg-[#8b263e] hover:bg-[#a8324e] text-white px-5 py-2 rounded-lg text-sm font-medium transition"
+                    >
+                      + Впиши оценка
+                    </button>
+                  </form>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {(role === 'student'
+                    ? students.filter((s) => s.id === currentStudentId)
+                    : students
+                  ).map((st) => {
+                    const stGrades = grades.filter((g) => g.studentId === st.id);
+                    const avg = stGrades.length
+                      ? (
+                          stGrades.reduce((acc, item) => acc + item.value, 0) /
+                          stGrades.length
+                        ).toFixed(2)
+                      : '-';
+
+                    return (
+                      <div
+                        key={st.id}
+                        className="bg-[#161b22] border border-[#30363d] rounded-xl p-4 space-y-3"
+                      >
+                        <div className="flex justify-between items-center border-b border-[#30363d] pb-2">
+                          <div>
+                            <h3 className="font-bold text-base text-white">{st.name}</h3>
+                            <span className="text-xs text-gray-400">{st.class}. клас</span>
+                          </div>
+                          <div className="text-right">
+                            <div className="text-xs text-gray-400">Ср. успех</div>
+                            <div className="text-lg font-bold text-[#e57373]">{avg}</div>
+                          </div>
+                        </div>
+
+                        <div className="space-y-2">
+                          {stGrades.length === 0 ? (
+                            <p className="text-xs text-gray-500 italic">Няма вписани оценки.</p>
+                          ) : (
+                            stGrades.map((g) => (
+                              <div
+                                key={g.id}
+                                className="flex justify-between items-center gap-2 bg-[#21262d] p-2.5 rounded-lg border border-[#30363d]/50"
+                              >
+                                <div className="min-w-0">
+                                  <div className="text-xs font-medium text-gray-200 truncate">
+                                    {g.subject}
+                                  </div>
+                                  <div className="text-[11px] text-gray-400 truncate">
+                                    {g.note} • <span className="text-gray-500">{g.date}</span>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span
+                                    className={`text-base font-bold px-2.5 py-0.5 rounded ${
+                                      g.value >= 5
+                                        ? 'bg-emerald-950/60 text-emerald-400 border border-emerald-800'
+                                        : g.value >= 4
+                                        ? 'bg-yellow-950/60 text-yellow-400 border border-yellow-800'
+                                        : 'bg-rose-950/60 text-rose-400 border border-rose-800'
+                                    }`}
+                                  >
+                                    {g.value}
+                                  </span>
+
+                                  {role === 'teacher' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteGrade(g.id)}
+                                      title="Изтрий оценка"
+                                      className="text-xs px-2 py-1 rounded bg-[#161b22] hover:bg-rose-950/60 text-gray-400 hover:text-rose-300 border border-[#30363d] transition"
+                                    >
+                                      ✕
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* ДОМАШНИ РАБОТИ */}
+            {activeTab === 'homeworks' && (
+              <div className="space-y-6">
+                {role === 'teacher' && (
+                  <form
+                    key={hwFormKey}
+                    onSubmit={handleAddHomework}
+                    className="bg-[#161b22] border border-[#30363d] p-5 rounded-xl space-y-4"
+                  >
+                    <h3 className="font-bold text-gray-200">Възлагане на ново домашно</h3>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label className="block text-xs text-gray-400 mb-1">Предмет</label>
+                        <input
+                          type="text"
+                          value={newHw.subject}
+                          onChange={(e) =>
+                            setNewHw((prev) => ({ ...prev, subject: e.target.value }))
+                          }
+                          className="w-full bg-[#21262d] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-gray-400 mb-1">Заглавие</label>
+                        <input
+                          type="text"
+                          placeholder="напр. Домашно №1"
+                          value={newHw.title}
+                          onChange={(e) =>
+                            setNewHw((prev) => ({ ...prev, title: e.target.value }))
+                          }
+                          className="w-full bg-[#21262d] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-gray-400 mb-1">Краен срок</label>
+                        <input
+                          type="date"
+                          value={newHw.dueDate}
+                          onChange={(e) =>
+                            setNewHw((prev) => ({ ...prev, dueDate: e.target.value }))
+                          }
+                          className="w-full bg-[#21262d] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white"
+                          required
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs text-gray-400 mb-1">Описание / Условие</label>
+                      <textarea
+                        rows="3"
+                        value={newHw.description}
+                        onChange={(e) =>
+                          setNewHw((prev) => ({ ...prev, description: e.target.value }))
+                        }
+                        className="w-full bg-[#21262d] border border-[#30363d] text-sm p-3 rounded-lg outline-none text-white"
+                        required
+                      ></textarea>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs text-gray-400 mb-1">
+                        Прикачи PDF документ към домашното (по избор)
+                      </label>
+                      <input
+                        type="file"
+                        accept="application/pdf,.pdf"
+                        onChange={handleNewHwPdfChange}
+                        className="block w-full text-xs text-gray-300 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-[#21262d] file:text-[#e57373] hover:file:bg-[#30363d] cursor-pointer"
+                      />
+                      {newHw.pdfFile && (
+                        <p className="text-xs text-emerald-400 mt-1">
+                          Избран PDF: {newHw.pdfFile.name} ({formatFileSize(newHw.pdfFile.size)})
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="bg-[#8b263e] hover:bg-[#a8324e] text-white px-5 py-2 rounded-lg text-sm font-medium transition"
+                    >
+                      Публикувай домашно
+                    </button>
+                  </form>
+                )}
+
+                {homeworks.length === 0 ? (
+                  <div className="bg-[#161b22] border border-[#30363d] rounded-xl p-8 text-center text-sm text-gray-400">
+                    Няма възложени домашни работи.
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {homeworks.map((hw) => {
+                      const mySubmission = hw.submissions?.[currentStudentId];
+                      const draft = hwSubmissionDrafts[hw.id] || { text: '', pdfFile: null };
+
+                      return (
+                        <div
+                          key={hw.id}
+                          className="bg-[#161b22] border border-[#30363d] p-5 rounded-xl space-y-3"
+                        >
+                          <div className="flex justify-between items-start gap-3">
+                            <div>
+                              <span className="text-xs text-[#e57373] font-medium uppercase tracking-wider">
+                                {hw.subject}
+                              </span>
+                              <h3 className="text-lg font-bold text-white">{hw.title}</h3>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-xs bg-[#21262d] border border-[#30363d] px-3 py-1 rounded-full text-gray-300">
+                                Срок: {hw.dueDate}
+                              </span>
+                              {role === 'teacher' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteHomework(hw.id)}
+                                  className="text-xs bg-[#21262d] hover:bg-rose-950/60 text-gray-400 hover:text-rose-300 border border-[#30363d] px-2.5 py-1 rounded-lg"
+                                >
+                                  Изтрий
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <p className="text-sm text-gray-300 bg-[#0d1117] p-3 rounded-lg border border-[#30363d]/50 whitespace-pre-wrap">
+                            {hw.description}
+                          </p>
+
+                          {hw.pdfFile && (
+                            <div className="flex items-center justify-between bg-[#21262d] border border-[#30363d] px-3.5 py-2.5 rounded-lg">
+                              <div className="text-xs text-gray-200">
+                                <span className="font-semibold text-[#e57373]">PDF материал:</span>{' '}
+                                {hw.pdfFile.name}{' '}
+                                <span className="text-gray-400">
+                                  ({formatFileSize(hw.pdfFile.size)})
+                                </span>
+                              </div>
+                              <a
+                                href={hw.pdfFile.dataUrl}
+                                download={hw.pdfFile.name}
+                                className="text-xs bg-[#8b263e] hover:bg-[#a8324e] text-white px-3 py-1.5 rounded-md font-medium"
+                              >
+                                Изтегли PDF
+                              </a>
+                            </div>
+                          )}
+
+                          {role === 'student' && (
+                            <div className="mt-4 pt-4 border-t border-[#30363d] space-y-3">
+                              <h4 className="text-sm font-semibold text-gray-200">
+                                Твоето предаване:
+                              </h4>
+                              {mySubmission ? (
+                                <div className="bg-emerald-950/30 border border-emerald-800/50 p-3 rounded-lg text-sm text-emerald-300 space-y-2">
+                                  <div>
+                                    ✓ Предадено ({mySubmission.submittedAt}):
+                                    {mySubmission.text ? ` „${mySubmission.text}“` : ''}
+                                  </div>
+                                  {mySubmission.pdfFile && (
+                                    <div className="flex items-center justify-between bg-[#0d1117]/80 px-3 py-2 rounded border border-emerald-800/40">
+                                      <span className="text-xs text-emerald-200">
+                                        PDF файл: {mySubmission.pdfFile.name}
+                                      </span>
+                                      <a
+                                        href={mySubmission.pdfFile.dataUrl}
+                                        download={mySubmission.pdfFile.name}
+                                        className="text-xs underline text-emerald-300 hover:text-white"
+                                      >
+                                        Изтегли
+                                      </a>
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="space-y-2.5">
+                                  <input
+                                    type="text"
+                                    placeholder="Коментар / отговор (по избор)..."
+                                    value={draft.text}
+                                    onChange={(e) =>
+                                      setHwSubmissionDrafts((prev) => ({
+                                        ...prev,
+                                        [hw.id]: { ...draft, text: e.target.value }
+                                      }))
+                                    }
+                                    className="w-full bg-[#21262d] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white"
+                                  />
+                                  <div className="flex flex-wrap items-center justify-between gap-3">
+                                    <input
+                                      type="file"
+                                      accept="application/pdf,.pdf"
+                                      onChange={(e) => handleStudentHwPdfChange(hw.id, e)}
+                                      className="text-xs text-gray-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-[#21262d] file:text-[#e57373] hover:file:bg-[#30363d] cursor-pointer"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSubmitHomework(hw.id)}
+                                      className="bg-[#8b263e] hover:bg-[#a8324e] text-white px-4 py-2 rounded-lg text-sm font-medium"
+                                    >
+                                      Предай домашно
+                                    </button>
+                                  </div>
+                                  {draft.pdfFile && (
+                                    <p className="text-xs text-emerald-400">
+                                      Прикачен PDF: {draft.pdfFile.name}
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {role === 'teacher' && (
+                            <div className="mt-4 pt-4 border-t border-[#30363d] space-y-2">
+                              <h4 className="text-xs font-bold text-gray-400 uppercase">
+                                Предадени работи ({Object.keys(hw.submissions || {}).length}):
+                              </h4>
+                              {Object.keys(hw.submissions || {}).length === 0 ? (
+                                <p className="text-xs text-gray-500 italic">Все още няма предадени работи.</p>
+                              ) : (
+                                Object.entries(hw.submissions).map(([stId, sub]) => {
+                                  const student = students.find((s) => s.id === stId);
+                                  const normalized =
+                                    typeof sub === 'string' ? { text: sub, pdfFile: null } : sub;
+
+                                  return (
+                                    <div
+                                      key={stId}
+                                      className="text-xs bg-[#21262d] p-3 rounded-lg border border-[#30363d] flex flex-wrap justify-between items-center gap-2"
+                                    >
+                                      <div>
+                                        <span className="font-semibold text-white">
+                                          {student ? student.name : stId}
+                                        </span>
+                                        {normalized.submittedAt && (
+                                          <span className="text-gray-500 ml-2">
+                                            ({normalized.submittedAt})
+                                          </span>
+                                        )}
+                                        {normalized.text && (
+                                          <p className="text-gray-300 mt-1">{normalized.text}</p>
+                                        )}
+                                      </div>
+
+                                      {normalized.pdfFile && (
+                                        <a
+                                          href={normalized.pdfFile.dataUrl}
+                                          download={normalized.pdfFile.name}
+                                          className="bg-[#8b263e] hover:bg-[#a8324e] text-white px-3 py-1.5 rounded font-medium"
+                                        >
+                                          PDF: {normalized.pdfFile.name}
+                                        </a>
+                                      )}
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* КОНТРОЛНИ И ТЕСТОВЕ */}
+            {activeTab === 'exams' && (
+              <div className="space-y-6">
+                {role === 'student' && activeExam ? (
+                  <div className="bg-[#161b22] border border-[#30363d] p-6 rounded-xl space-y-6">
+                    <div className="flex flex-wrap justify-between items-center gap-4 border-b border-[#30363d] pb-4">
+                      <div>
+                        <span className="text-xs text-[#e57373] uppercase font-semibold">
+                          {activeExam.subject}
+                        </span>
+                        <h2 className="text-xl font-bold text-white">{activeExam.title}</h2>
+                        <span className="text-xs text-gray-400">
+                          Ученик: {currentStudent?.name}
+                        </span>
+                      </div>
+
+                      <div className="bg-[#8b263e]/20 border border-[#8b263e] px-4 py-2 rounded-lg text-center">
+                        <div className="text-xs text-gray-400">Оставащо време</div>
+                        <div className="text-2xl font-mono font-bold text-[#e57373]">
+                          {formatTimer(timeLeft)}
+                        </div>
+                      </div>
+                    </div>
+
+                    {activeExam.instructions && (
+                      <div className="bg-[#0d1117] border border-[#30363d]/70 p-4 rounded-lg text-sm text-gray-300 whitespace-pre-wrap">
+                        {activeExam.instructions}
+                      </div>
+                    )}
+
+                    {activeExam.pdfFile ? (
+                      <div className="flex flex-wrap items-center justify-between gap-3 bg-[#21262d] border border-[#30363d] p-4 rounded-lg">
+                        <div className="text-sm text-gray-200">
+                          <span className="font-semibold text-[#e57373]">Условие на контролното (PDF):</span>{' '}
+                          {activeExam.pdfFile.name} ({formatFileSize(activeExam.pdfFile.size)})
+                        </div>
+                        <a
+                          href={activeExam.pdfFile.dataUrl}
+                          download={activeExam.pdfFile.name}
+                          className="bg-[#8b263e] hover:bg-[#a8324e] text-white text-xs font-semibold px-4 py-2 rounded-lg"
+                        >
+                          Изтегли условието (PDF)
+                        </a>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-gray-400 italic">
+                        Към това контролно няма прикачен PDF файл от учителя.
+                      </p>
+                    )}
+
+                    <div className="space-y-4 bg-[#21262d] border border-[#30363d] p-4 rounded-xl">
+                      <h3 className="text-sm font-bold text-white">
+                        Предаване на решението (PDF документ)
+                      </h3>
+
+                      <div>
+                        <label className="block text-xs text-gray-400 mb-1">
+                          Прикачи своя PDF файл с решенията
+                        </label>
+                        <input
+                          key={examSubmitInputKey}
+                          type="file"
+                          accept="application/pdf,.pdf"
+                          onChange={handleStudentExamPdfChange}
+                          className="block w-full text-xs text-gray-300 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-[#161b22] file:text-[#e57373] hover:file:bg-[#30363d] cursor-pointer"
+                        />
+                        {studentExamPdf && (
+                          <p className="text-xs text-emerald-400 mt-1.5">
+                            Избран PDF за предаване: {studentExamPdf.name} (
+                            {formatFileSize(studentExamPdf.size)})
+                          </p>
+                        )}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs text-gray-400 mb-1">
+                          Бележка към работата (по избор)
+                        </label>
+                        <input
+                          type="text"
+                          value={studentExamNote}
+                          onChange={(e) => setStudentExamNote(e.target.value)}
+                          placeholder="напр. Решения на задачи 1–5..."
+                          className="w-full bg-[#161b22] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white"
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => finalizeExamSubmission(false)}
+                      className="w-full bg-[#8b263e] hover:bg-[#a8324e] text-white py-3 rounded-lg font-bold transition"
+                    >
+                      Приключи и предай контролното (PDF)
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    {role === 'teacher' && (
+                      <form
+                        key={examFormKey}
+                        onSubmit={handleAddExam}
+                        className="bg-[#161b22] border border-[#30363d] p-5 rounded-xl space-y-4"
+                      >
+                        <h3 className="font-bold text-gray-200">
+                          Създаване на контролно / тест с времетраене и PDF
+                        </h3>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                          <div>
+                            <label className="block text-xs text-gray-400 mb-1">Заглавие</label>
+                            <input
+                              type="text"
+                              placeholder="напр. Контролна работа №1"
+                              value={newExam.title}
+                              onChange={(e) =>
+                                setNewExam((prev) => ({ ...prev, title: e.target.value }))
+                              }
+                              className="w-full bg-[#21262d] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white"
+                              required
+                            />
+                          </div>
+
+                          <div>
+                            <label className="block text-xs text-gray-400 mb-1">Предмет</label>
+                            <input
+                              type="text"
+                              value={newExam.subject}
+                              onChange={(e) =>
+                                setNewExam((prev) => ({ ...prev, subject: e.target.value }))
+                              }
+                              className="w-full bg-[#21262d] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white"
+                            />
+                          </div>
+
+                          <div>
+                            <label className="block text-xs text-gray-400 mb-1">
+                              Времетраене (минути)
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              max="300"
+                              value={newExam.durationMinutes}
+                              onChange={(e) =>
+                                setNewExam((prev) => ({
+                                  ...prev,
+                                  durationMinutes: e.target.value
+                                }))
+                              }
+                              className="w-full bg-[#21262d] border border-[#30363d] text-sm px-3 py-2 rounded-lg outline-none text-white"
+                              required
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs text-gray-400 mb-1">
+                            Указания към учениците (по избор)
+                          </label>
+                          <textarea
+                            rows="2"
+                            value={newExam.instructions}
+                            onChange={(e) =>
+                              setNewExam((prev) => ({ ...prev, instructions: e.target.value }))
+                            }
+                            placeholder="напр. Изтеглете PDF файла, решете задачите и качете решението си в PDF формат преди изтичане на времето."
+                            className="w-full bg-[#21262d] border border-[#30363d] text-sm p-3 rounded-lg outline-none text-white"
+                          ></textarea>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs text-gray-400 mb-1">
+                            Прикачи PDF с контролното / теста
+                          </label>
+                          <input
+                            type="file"
+                            accept="application/pdf,.pdf"
+                            onChange={handleNewExamPdfChange}
+                            className="block w-full text-xs text-gray-300 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-[#21262d] file:text-[#e57373] hover:file:bg-[#30363d] cursor-pointer"
+                          />
+                          {newExam.pdfFile && (
+                            <p className="text-xs text-emerald-400 mt-1">
+                              Избран PDF: {newExam.pdfFile.name} (
+                              {formatFileSize(newExam.pdfFile.size)})
+                            </p>
+                          )}
+                        </div>
+
+                        <button
+                          type="submit"
+                          className="bg-[#8b263e] hover:bg-[#a8324e] text-white px-5 py-2 rounded-lg text-sm font-medium transition"
+                        >
+                          Публикувай контролно
+                        </button>
+                      </form>
+                    )}
+
+                    {exams.length === 0 ? (
+                      <div className="bg-[#161b22] border border-[#30363d] rounded-xl p-8 text-center text-sm text-gray-400">
+                        Няма създадени контролни или тестове.
+                      </div>
+                    ) : (
+                      <div className="space-y-4">
+                        {exams.map((ex) => {
+                          const mySub = ex.submissions?.[currentStudentId];
+
+                          return (
+                            <div
+                              key={ex.id}
+                              className="bg-[#161b22] border border-[#30363d] p-5 rounded-xl space-y-3"
+                            >
+                              <div className="flex flex-wrap justify-between items-start gap-3">
+                                <div>
+                                  <span className="text-xs text-[#e57373] uppercase tracking-wider font-semibold">
+                                    {ex.subject}
+                                  </span>
+                                  <h3 className="text-lg font-bold text-white">{ex.title}</h3>
+                                  <p className="text-xs text-gray-400 mt-1">
+                                    Времетраене: {ex.durationMinutes} мин.
+                                    {ex.pdfFile ? ` • PDF: ${ex.pdfFile.name}` : ' • Без PDF'}
+                                  </p>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  {role === 'student' ? (
+                                    mySub ? (
+                                      <span className="text-xs bg-emerald-950/50 text-emerald-300 border border-emerald-800 px-3 py-1.5 rounded-lg font-medium">
+                                        ✓ Предадено ({mySub.submittedAt})
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => startExam(ex)}
+                                        className="bg-[#8b263e] hover:bg-[#a8324e] text-white px-5 py-2.5 rounded-lg text-sm font-semibold transition"
+                                      >
+                                        Започни и стартирай таймера
+                                      </button>
+                                    )
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteExam(ex.id)}
+                                      className="text-xs bg-[#21262d] hover:bg-rose-950/60 text-gray-400 hover:text-rose-300 border border-[#30363d] px-3 py-1.5 rounded-lg"
+                                    >
+                                      Изтрий
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {ex.instructions && (
+                                <p className="text-xs text-gray-300 bg-[#0d1117] p-3 rounded-lg border border-[#30363d]/50 whitespace-pre-wrap">
+                                  {ex.instructions}
+                                </p>
+                              )}
+
+                              {ex.pdfFile && role === 'teacher' && (
+                                <div className="flex items-center justify-between bg-[#21262d] border border-[#30363d] px-3.5 py-2 rounded-lg text-xs">
+                                  <span className="text-gray-200">
+                                    Файл от учител: <strong>{ex.pdfFile.name}</strong>
+                                  </span>
+                                  <a
+                                    href={ex.pdfFile.dataUrl}
+                                    download={ex.pdfFile.name}
+                                    className="text-[#e57373] hover:underline font-medium"
+                                  >
+                                    Изтегли PDF
+                                  </a>
+                                </div>
+                              )}
+
+                              {role === 'student' && mySub && mySub.pdfFile && (
+                                <div className="flex items-center justify-between bg-emerald-950/25 border border-emerald-800/40 px-3.5 py-2 rounded-lg text-xs">
+                                  <span className="text-emerald-200">
+                                    Предаден от теб PDF: {mySub.pdfFile.name}
+                                  </span>
+                                  <a
+                                    href={mySub.pdfFile.dataUrl}
+                                    download={mySub.pdfFile.name}
+                                    className="text-emerald-300 underline"
+                                  >
+                                    Изтегли
+                                  </a>
+                                </div>
+                              )}
+
+                              {role === 'teacher' && (
+                                <div className="mt-3 pt-3 border-t border-[#30363d] space-y-2">
+                                  <h4 className="text-xs font-bold text-gray-400 uppercase">
+                                    Предадени работи от ученици (
+                                    {Object.keys(ex.submissions || {}).length}):
+                                  </h4>
+                                  {Object.keys(ex.submissions || {}).length === 0 ? (
+                                    <p className="text-xs text-gray-500 italic">
+                                      Няма предадени работи за това контролно.
+                                    </p>
+                                  ) : (
+                                    Object.entries(ex.submissions).map(([stId, sub]) => {
+                                      const student = students.find((s) => s.id === stId);
+                                      return (
+                                        <div
+                                          key={stId}
+                                          className="text-xs bg-[#21262d] p-3 rounded-lg border border-[#30363d] flex flex-wrap justify-between items-center gap-2"
+                                        >
+                                          <div>
+                                            <span className="font-semibold text-white">
+                                              {student ? student.name : stId}
+                                            </span>
+                                            <span className="text-gray-500 ml-2">
+                                              ({sub.submittedAt}
+                                              {sub.autoSubmitted ? ' • авто-предаване' : ''})
+                                            </span>
+                                            {sub.note && (
+                                              <p className="text-gray-300 mt-1">{sub.note}</p>
+                                            )}
+                                          </div>
+
+                                          {sub.pdfFile ? (
+                                            <a
+                                              href={sub.pdfFile.dataUrl}
+                                              download={sub.pdfFile.name}
+                                              className="bg-[#8b263e] hover:bg-[#a8324e] text-white px-3 py-1.5 rounded font-medium"
+                                            >
+                                              Изтегли PDF: {sub.pdfFile.name}
+                                            </a>
+                                          ) : (
+                                            <span className="text-gray-500 italic">
+                                              Без прикачен PDF
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    })
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </main>
+        </div>
+      );
+    }
+
+    class ErrorBoundary extends React.Component {
+      constructor(props) {
+        super(props);
+        this.state = { hasError: false, message: '' };
+      }
+      static getDerivedStateFromError(error) {
+        return { hasError: true, message: String(error?.message || error) };
+      }
+      componentDidCatch(error) {
+        console.error('UI ErrorBoundary:', error);
+      }
+      render() {
+        if (this.state.hasError) {
+          return (
+            <div className="min-h-screen flex items-center justify-center p-6">
+              <div className="bg-[#161b22] border border-rose-800 rounded-xl p-6 max-w-md w-full space-y-3">
+                <h2 className="text-base font-bold text-rose-400">Възникна грешка в интерфейса</h2>
+                <p className="text-xs text-gray-300 font-mono break-all">{this.state.message}</p>
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#8b263e] text-white"
+                >
+                  Презареди страницата
+                </button>
+              </div>
+            </div>
+          );
+        }
+        return this.props.children;
+      }
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
+    );
+  </script>
+</body>
+</html>
