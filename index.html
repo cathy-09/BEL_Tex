@@ -60,13 +60,21 @@
     const INITIAL_HOMEWORKS = [];
     const INITIAL_EXAMS = [];
 
+    // По желание вгради своя Bin ID тук, за да виждат учениците данните от базата веднага
+    // (ако Bin-ът е частен, можеш да сложиш и ключ за четене в readKey, но имай предвид, че кодът в GitHub Pages е видим).
+    const DEFAULT_CLOUD_CONFIG = {
+      masterKey: '',
+      readKey: '',
+      binId: ''
+    };
+
     const STORAGE_KEYS = {
       students: 'otlichnik_v6_students',
       grades: 'otlichnik_v6_grades',
       homeworks: 'otlichnik_v6_homeworks',
       exams: 'otlichnik_v6_exams',
       teacherPin: 'otlichnik_v7_teacher_pin',
-      cloudConfig: 'otlichnik_v7_cloud_config'
+      cloudConfig: 'otlichnik_v8_cloud_config'
     };
 
     // Помощна функция за прочитане на избран файл като Data URL (вкл. PDF)
@@ -103,13 +111,19 @@
       return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
     }
 
-    function isValidCloudConfig(cfg) {
+    function hasBinId(cfg) {
+      return Boolean(cfg && typeof cfg.binId === 'string' && cfg.binId.trim().length > 0);
+    }
+
+    function canReadCloud(cfg) {
+      return hasBinId(cfg);
+    }
+
+    function canWriteCloud(cfg) {
       return Boolean(
-        cfg &&
+        hasBinId(cfg) &&
           typeof cfg.masterKey === 'string' &&
-          cfg.masterKey.trim().length > 0 &&
-          typeof cfg.binId === 'string' &&
-          cfg.binId.trim().length > 0
+          cfg.masterKey.trim().length > 0
       );
     }
 
@@ -146,12 +160,17 @@
         const saved = localStorage.getItem(STORAGE_KEYS.cloudConfig);
         if (saved) {
           try {
-            return JSON.parse(saved);
+            const parsed = JSON.parse(saved);
+            return {
+              masterKey: parsed.masterKey || DEFAULT_CLOUD_CONFIG.masterKey || '',
+              readKey: parsed.readKey || DEFAULT_CLOUD_CONFIG.readKey || '',
+              binId: parsed.binId || DEFAULT_CLOUD_CONFIG.binId || ''
+            };
           } catch (e) {
-            return { masterKey: '', binId: '' };
+            return { ...DEFAULT_CLOUD_CONFIG };
           }
         }
-        return { masterKey: '', binId: '' };
+        return { ...DEFAULT_CLOUD_CONFIG };
       });
 
       const [dbSettingsOpen, setDbSettingsOpen] = React.useState(false);
@@ -243,15 +262,17 @@
       }, [teacherPin]);
 
       const pullFromCloud = React.useCallback(async (cfg) => {
-        if (!isValidCloudConfig(cfg)) return;
+        if (!canReadCloud(cfg)) return;
         const binId = cfg.binId.trim();
-        const masterKey = cfg.masterKey.trim();
+        const accessKey = (cfg.masterKey || cfg.readKey || '').trim();
+        const headers = {};
+        if (accessKey) {
+          headers['X-Access-Key'] = accessKey;
+        }
 
         const res = await fetch(`https://api.jsonbin.io/v3/b/${encodeURIComponent(binId)}/latest`, {
           method: 'GET',
-          headers: {
-            'X-Master-Key': masterKey
-          }
+          headers
         });
 
         if (!res.ok) {
@@ -295,13 +316,13 @@
 
       // Първоначално теглене и периодично опресняване от JSONBin.io
       React.useEffect(() => {
-        if (!isValidCloudConfig(cloudConfig)) {
-          setCloudStatus('Локален режим (не е свързана база)');
+        if (!canReadCloud(cloudConfig)) {
+          setCloudStatus('Локален режим (не е зададен Bin ID)');
           return;
         }
 
         let cancelled = false;
-        setCloudStatus('JSONBin: свързване...');
+        setCloudStatus(canWriteCloud(cloudConfig) ? 'JSONBin: свързване...' : 'JSONBin: режим само за четене...');
 
         const runPoll = async () => {
           if (cancelled) return;
@@ -310,13 +331,13 @@
           } catch (err) {
             if (!cancelled) {
               console.error('JSONBin read error:', err);
-              setCloudStatus('JSONBin: грешка при четене (провери Key / Bin ID)');
+              setCloudStatus('JSONBin: грешка при четене (провери Bin ID / достъп)');
             }
           }
         };
 
         runPoll();
-        const timer = setInterval(runPoll, 5000);
+        const timer = setInterval(runPoll, 15000);
 
         return () => {
           cancelled = true;
@@ -324,10 +345,10 @@
         };
       }, [cloudConfig, pullFromCloud]);
 
-      // Запис на промените в JSONBin.io
+      // Запис на промените в JSONBin.io (само ако е зададен Master Key)
       const syncToCloud = React.useCallback(
         async (nextPayload) => {
-          if (!isValidCloudConfig(cloudConfig) || applyingRemoteRef.current) return;
+          if (!canWriteCloud(cloudConfig) || applyingRemoteRef.current) return;
           const binId = cloudConfig.binId.trim();
           const masterKey = cloudConfig.masterKey.trim();
           const ts = Date.now();
@@ -435,12 +456,13 @@
 
       const handleSaveDbConfig = (e) => {
         e.preventDefault();
-        if (!isValidCloudConfig(dbDraft)) {
-          alert('Попълни X-Master-Key и Bin ID (или натисни „Създай нов Bin автоматично“).');
+        if (!hasBinId(dbDraft)) {
+          alert('Попълни поне Bin ID (или натисни „Създай нов Bin автоматично“ с X-Master-Key).');
           return;
         }
         const cleaned = {
-          masterKey: dbDraft.masterKey.trim(),
+          masterKey: (dbDraft.masterKey || '').trim(),
+          readKey: (dbDraft.readKey || '').trim(),
           binId: dbDraft.binId.trim()
         };
         localStorage.setItem(STORAGE_KEYS.cloudConfig, JSON.stringify(cleaned));
@@ -455,8 +477,9 @@
           return;
         }
         localStorage.removeItem(STORAGE_KEYS.cloudConfig);
-        setCloudConfig({ masterKey: '', binId: '' });
-        setDbDraft({ masterKey: '', binId: '' });
+        const resetCfg = { ...DEFAULT_CLOUD_CONFIG };
+        setCloudConfig(resetCfg);
+        setDbDraft(resetCfg);
         lastRemoteUpdatedAtRef.current = 0;
         setLastCloudSync('');
         setCloudStatus('Локален режим (не е свързана база)');
@@ -963,7 +986,7 @@
                       Въведи своя X-Master-Key и вече съществуващ Bin ID или натисни „Създай нов Bin автоматично“.
                     </p>
                   </div>
-                  {isValidCloudConfig(cloudConfig) && (
+                  {hasBinId(cloudConfig) && (
                     <button
                       type="button"
                       onClick={handleDisconnectDb}
@@ -976,7 +999,7 @@
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs text-gray-400 mb-1">X-Master-Key *</label>
+                    <label className="block text-xs text-gray-400 mb-1">X-Master-Key (за запис и създаване на Bin)</label>
                     <input
                       type="password"
                       value={dbDraft.masterKey || ''}
@@ -996,6 +1019,9 @@
                     />
                   </div>
                 </div>
+                <p className="text-[11px] text-gray-400">
+                  Съвет: За да виждат учениците оценките автоматично без да въвеждат ключове, задай своя <code className="text-gray-200">binId</code> в <code className="text-gray-200">DEFAULT_CLOUD_CONFIG</code> в кода и направи Bin-а публичен за четене (или сложи ключ за четене само ако е допустимо).
+                </p>
 
                 <div className="flex flex-wrap justify-between items-center gap-2 pt-2">
                   <button
