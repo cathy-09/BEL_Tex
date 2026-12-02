@@ -3,12 +3,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Електронен Дневник "Отличник" — Облачна синхронизация</title>
+  <title>Електронен Дневник "Отличник" — Firebase Облак</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-  <!-- Без външни SDK-та: използва стандартния браузърен fetch към JSONBin.io -->
+
+  <!-- Firebase Web SDK (Compat) за Realtime Database -->
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+
   <style>
     body {
       background-color: #0d1117;
@@ -60,21 +64,13 @@
     const INITIAL_HOMEWORKS = [];
     const INITIAL_EXAMS = [];
 
-    // По желание вгради своя Bin ID тук, за да виждат учениците данните от базата веднага
-    // (ако Bin-ът е частен, можеш да сложиш и ключ за четене в readKey, но имай предвид, че кодът в GitHub Pages е видим).
-    const DEFAULT_CLOUD_CONFIG = {
-      masterKey: '',
-      readKey: '',
-      binId: '6b0d4ab275de94618d36f1f5'
-    };
-
     const STORAGE_KEYS = {
       students: 'otlichnik_v6_students',
       grades: 'otlichnik_v6_grades',
       homeworks: 'otlichnik_v6_homeworks',
       exams: 'otlichnik_v6_exams',
       teacherPin: 'otlichnik_v7_teacher_pin',
-      cloudConfig: 'otlichnik_v8_cloud_config'
+      firebaseConfig: 'otlichnik_v8_firebase_config'
     };
 
     // Помощна функция за прочитане на избран файл като Data URL (вкл. PDF)
@@ -111,19 +107,14 @@
       return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
     }
 
-    function hasBinId(cfg) {
-      return Boolean(cfg && typeof cfg.binId === 'string' && cfg.binId.trim().length > 0);
-    }
-
-    function canReadCloud(cfg) {
-      return hasBinId(cfg);
-    }
-
-    function canWriteCloud(cfg) {
+    function isValidFirebaseConfig(cfg) {
       return Boolean(
-        hasBinId(cfg) &&
-          typeof cfg.masterKey === 'string' &&
-          cfg.masterKey.trim().length > 0
+        cfg &&
+          typeof cfg === 'object' &&
+          typeof cfg.databaseURL === 'string' &&
+          cfg.databaseURL.trim().length > 0 &&
+          typeof cfg.apiKey === 'string' &&
+          cfg.apiKey.trim().length > 0
       );
     }
 
@@ -156,29 +147,26 @@
         return saved || '1234';
       });
 
-      const [cloudConfig, setCloudConfig] = React.useState(() => {
-        const saved = localStorage.getItem(STORAGE_KEYS.cloudConfig);
+      const [firebaseConfig, setFirebaseConfig] = React.useState(() => {
+        const saved = localStorage.getItem(STORAGE_KEYS.firebaseConfig);
         if (saved) {
           try {
-            const parsed = JSON.parse(saved);
-            return {
-              masterKey: parsed.masterKey || DEFAULT_CLOUD_CONFIG.masterKey || '',
-              readKey: parsed.readKey || DEFAULT_CLOUD_CONFIG.readKey || '',
-              binId: parsed.binId || DEFAULT_CLOUD_CONFIG.binId || ''
-            };
+            return JSON.parse(saved);
           } catch (e) {
-            return { ...DEFAULT_CLOUD_CONFIG };
+            return null;
           }
         }
-        return { ...DEFAULT_CLOUD_CONFIG };
+        return null;
       });
 
       const [dbSettingsOpen, setDbSettingsOpen] = React.useState(false);
-      const [dbDraft, setDbDraft] = React.useState(cloudConfig);
-      const [creatingBin, setCreatingBin] = React.useState(false);
-      const [cloudStatus, setCloudStatus] = React.useState('Локален режим (не е свързана база)');
+      const [dbDraftText, setDbDraftText] = React.useState(() =>
+        firebaseConfig ? JSON.stringify(firebaseConfig, null, 2) : ''
+      );
+      const [cloudStatus, setCloudStatus] = React.useState('Локален режим (не е свързан Firebase)');
       const [lastCloudSync, setLastCloudSync] = React.useState('');
 
+      const dbRef = React.useRef(null);
       const applyingRemoteRef = React.useRef(false);
       const lastRemoteUpdatedAtRef = React.useRef(0);
 
@@ -261,124 +249,128 @@
         localStorage.setItem(STORAGE_KEYS.teacherPin, teacherPin);
       }, [teacherPin]);
 
-      const pullFromCloud = React.useCallback(async (cfg) => {
-        if (!canReadCloud(cfg)) return;
-        const binId = cfg.binId.trim();
-        const accessKey = (cfg.masterKey || cfg.readKey || '').trim();
-        const headers = {};
-        if (accessKey) {
-          headers['X-Access-Key'] = accessKey;
-        }
-
-        const res = await fetch(`https://api.jsonbin.io/v3/b/${encodeURIComponent(binId)}/latest`, {
-          method: 'GET',
-          headers
-        });
-
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-
-        const data = await res.json();
-        const remote = data?.record;
-        if (!remote || typeof remote !== 'object') return;
-
-        const remoteTs = Number(remote.updatedAt || 0);
-        if (remoteTs > 0 && remoteTs <= lastRemoteUpdatedAtRef.current) {
-          return;
-        }
-        if (remoteTs > 0) {
-          lastRemoteUpdatedAtRef.current = remoteTs;
-        }
-
-        applyingRemoteRef.current = true;
-        if (Array.isArray(remote.students)) {
-          setStudents(remote.students);
-        }
-        if (Array.isArray(remote.grades)) {
-          setGrades(remote.grades);
-        }
-        if (Array.isArray(remote.homeworks)) {
-          setHomeworks(remote.homeworks);
-        }
-        if (Array.isArray(remote.exams)) {
-          setExams(remote.exams);
-        }
-        if (typeof remote.teacherPin === 'string' && remote.teacherPin.length > 0) {
-          setTeacherPin(remote.teacherPin);
-        }
-        setLastCloudSync(new Date().toLocaleTimeString('bg-BG'));
-        setCloudStatus('JSONBin: свързано');
-        setTimeout(() => {
-          applyingRemoteRef.current = false;
-        }, 0);
-      }, []);
-
-      // Първоначално теглене и периодично опресняване от JSONBin.io
+      // Инициализиране и слушане в реално време на Firebase Realtime Database
       React.useEffect(() => {
-        if (!canReadCloud(cloudConfig)) {
-          setCloudStatus('Локален режим (не е зададен Bin ID)');
+        if (!isValidFirebaseConfig(firebaseConfig)) {
+          dbRef.current = null;
+          setCloudStatus('Локален режим (не е свързан Firebase)');
           return;
         }
 
         let cancelled = false;
-        setCloudStatus(canWriteCloud(cloudConfig) ? 'JSONBin: свързване...' : 'JSONBin: режим само за четене...');
+        let dataNodeRef = null;
+        setCloudStatus('Firebase: свързване...');
 
-        const runPoll = async () => {
-          if (cancelled) return;
-          try {
-            await pullFromCloud(cloudConfig);
-          } catch (err) {
-            if (!cancelled) {
-              console.error('JSONBin read error:', err);
-              setCloudStatus('JSONBin: грешка при четене (провери Bin ID / достъп)');
+        try {
+          const cleanConfig = {
+            apiKey: firebaseConfig.apiKey.trim(),
+            authDomain: (firebaseConfig.authDomain || '').trim(),
+            databaseURL: firebaseConfig.databaseURL.trim(),
+            projectId: (firebaseConfig.projectId || '').trim(),
+            storageBucket: (firebaseConfig.storageBucket || '').trim(),
+            messagingSenderId: (firebaseConfig.messagingSenderId || '').trim(),
+            appId: (firebaseConfig.appId || '').trim()
+          };
+
+          const existingApp = firebase.apps.find((a) => a.name === 'otlichnik_app');
+          const appInstance = existingApp
+            ? existingApp
+            : firebase.initializeApp(cleanConfig, 'otlichnik_app');
+
+          const db = firebase.database(appInstance);
+          dbRef.current = db;
+          dataNodeRef = db.ref('otlichnik_data');
+
+          const handleValue = (snapshot) => {
+            if (cancelled) return;
+            const remote = snapshot.val();
+            if (!remote || typeof remote !== 'object') {
+              setLastCloudSync(new Date().toLocaleTimeString('bg-BG'));
+              setCloudStatus('Firebase: свързано');
+              return;
             }
-          }
-        };
 
-        runPoll();
-        const timer = setInterval(runPoll, 15000);
+            const remoteTs = Number(remote.updatedAt || 0);
+            if (remoteTs > 0 && remoteTs <= lastRemoteUpdatedAtRef.current) {
+              setLastCloudSync(new Date().toLocaleTimeString('bg-BG'));
+              setCloudStatus('Firebase: свързано');
+              return;
+            }
+            if (remoteTs > 0) {
+              lastRemoteUpdatedAtRef.current = remoteTs;
+            }
 
-        return () => {
-          cancelled = true;
-          clearInterval(timer);
-        };
-      }, [cloudConfig, pullFromCloud]);
+            applyingRemoteRef.current = true;
+            if (Array.isArray(remote.students)) {
+              setStudents(remote.students);
+            }
+            if (Array.isArray(remote.grades)) {
+              setGrades(remote.grades);
+            } else if (remote.grades == null) {
+              setGrades([]);
+            }
+            if (Array.isArray(remote.homeworks)) {
+              setHomeworks(remote.homeworks);
+            } else if (remote.homeworks == null) {
+              setHomeworks([]);
+            }
+            if (Array.isArray(remote.exams)) {
+              setExams(remote.exams);
+            } else if (remote.exams == null) {
+              setExams([]);
+            }
+            if (typeof remote.teacherPin === 'string' && remote.teacherPin.length > 0) {
+              setTeacherPin(remote.teacherPin);
+            }
+            setLastCloudSync(new Date().toLocaleTimeString('bg-BG'));
+            setCloudStatus('Firebase: свързано');
+            setTimeout(() => {
+              applyingRemoteRef.current = false;
+            }, 0);
+          };
 
-      // Запис на промените в JSONBin.io (само ако е зададен Master Key)
-      const syncToCloud = React.useCallback(
+          const handleError = (err) => {
+            if (cancelled) return;
+            console.error('Firebase read error:', err);
+            setCloudStatus('Firebase: грешка при достъп (провери Rules / Config)');
+          };
+
+          dataNodeRef.on('value', handleValue, handleError);
+
+          return () => {
+            cancelled = true;
+            if (dataNodeRef) {
+              dataNodeRef.off('value', handleValue);
+            }
+          };
+        } catch (err) {
+          console.error('Firebase init error:', err);
+          setCloudStatus('Firebase: невалидна конфигурация');
+        }
+      }, [firebaseConfig]);
+
+      // Запис на промените в Firebase Realtime Database
+      const syncToFirebase = React.useCallback(
         async (nextPayload) => {
-          if (!canWriteCloud(cloudConfig) || applyingRemoteRef.current) return;
-          const binId = cloudConfig.binId.trim();
-          const masterKey = cloudConfig.masterKey.trim();
+          if (!isValidFirebaseConfig(firebaseConfig) || !dbRef.current || applyingRemoteRef.current) {
+            return;
+          }
           const ts = Date.now();
           lastRemoteUpdatedAtRef.current = ts;
 
           try {
-            const res = await fetch(`https://api.jsonbin.io/v3/b/${encodeURIComponent(binId)}`, {
-              method: 'PUT',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-Master-Key': masterKey
-              },
-              body: JSON.stringify({
-                ...nextPayload,
-                updatedAt: ts
-              })
+            await dbRef.current.ref('otlichnik_data').set({
+              ...nextPayload,
+              updatedAt: ts
             });
-
-            if (!res.ok) {
-              throw new Error(`HTTP ${res.status}`);
-            }
-
             setLastCloudSync(new Date().toLocaleTimeString('bg-BG'));
-            setCloudStatus('JSONBin: синхронизирано');
+            setCloudStatus('Firebase: синхронизирано');
           } catch (err) {
-            console.error('JSONBin write error:', err);
-            setCloudStatus('JSONBin: грешка при запис');
+            console.error('Firebase write error:', err);
+            setCloudStatus('Firebase: грешка при запис');
           }
         },
-        [cloudConfig]
+        [firebaseConfig]
       );
 
       const commitStateChange = React.useCallback(
@@ -395,7 +387,7 @@
           if (partial.exams) setExams(partial.exams);
           if (partial.teacherPin) setTeacherPin(partial.teacherPin);
 
-          syncToCloud({
+          syncToFirebase({
             students: nextStudents,
             grades: nextGrades,
             homeworks: nextHomeworks,
@@ -403,86 +395,39 @@
             teacherPin: nextPin
           });
         },
-        [students, grades, homeworks, exams, teacherPin, syncToCloud]
+        [students, grades, homeworks, exams, teacherPin, syncToFirebase]
       );
 
-      const handleCreateNewBin = async () => {
-        const key = (dbDraft.masterKey || '').trim();
-        if (!key) {
-          alert('Първо въведи X-Master-Key от JSONBin.io.');
-          return;
-        }
-        setCreatingBin(true);
-        try {
-          const res = await fetch('https://api.jsonbin.io/v3/b', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Master-Key': key,
-              'X-Bin-Name': 'otlichnik-diary'
-            },
-            body: JSON.stringify({
-              students,
-              grades,
-              homeworks,
-              exams,
-              teacherPin,
-              updatedAt: Date.now()
-            })
-          });
-          if (!res.ok) {
-            throw new Error(`HTTP ${res.status}`);
-          }
-          const created = await res.json();
-          const newBinId = created?.metadata?.id;
-          if (!newBinId) {
-            throw new Error('Липсва ID на създадения Bin.');
-          }
-          const nextCfg = { masterKey: key, binId: newBinId };
-          setDbDraft(nextCfg);
-          localStorage.setItem(STORAGE_KEYS.cloudConfig, JSON.stringify(nextCfg));
-          lastRemoteUpdatedAtRef.current = Date.now();
-          setCloudConfig(nextCfg);
-          setLastCloudSync(new Date().toLocaleTimeString('bg-BG'));
-          setCloudStatus('JSONBin: създаден и свързан');
-          alert(`Създаден е нов Bin с ID: ${newBinId} и е свързан автоматично!`);
-        } catch (err) {
-          console.error(err);
-          alert('Неуспешно създаване на Bin. Провери X-Master-Key.');
-        } finally {
-          setCreatingBin(false);
-        }
-      };
-
-      const handleSaveDbConfig = (e) => {
+      const handleSaveFirebaseConfig = (e) => {
         e.preventDefault();
-        if (!hasBinId(dbDraft)) {
-          alert('Попълни поне Bin ID (или натисни „Създай нов Bin автоматично“ с X-Master-Key).');
-          return;
+        try {
+          const raw = (dbDraftText || '').trim();
+          const parsed = JSON.parse(raw);
+          if (!isValidFirebaseConfig(parsed)) {
+            alert('Конфигурацията трябва да съдържа поне валидни "apiKey" и "databaseURL".');
+            return;
+          }
+          localStorage.setItem(STORAGE_KEYS.firebaseConfig, JSON.stringify(parsed));
+          lastRemoteUpdatedAtRef.current = 0;
+          setFirebaseConfig(parsed);
+          setDbSettingsOpen(false);
+          alert('Конфигурацията за Firebase е запазена.');
+        } catch (err) {
+          alert('Невалиден JSON формат. Постави само валиден JSON обект от Firebase.');
         }
-        const cleaned = {
-          masterKey: (dbDraft.masterKey || '').trim(),
-          readKey: (dbDraft.readKey || '').trim(),
-          binId: dbDraft.binId.trim()
-        };
-        localStorage.setItem(STORAGE_KEYS.cloudConfig, JSON.stringify(cleaned));
-        lastRemoteUpdatedAtRef.current = 0;
-        setCloudConfig(cleaned);
-        setDbSettingsOpen(false);
-        alert('Връзката към JSONBin.io е запазена.');
       };
 
-      const handleDisconnectDb = () => {
-        if (!confirm('Да бъде ли прекъсната връзката с външната база данни на това устройство?')) {
+      const handleDisconnectFirebase = () => {
+        if (!confirm('Да бъде ли прекъсната връзката с Firebase на това устройство?')) {
           return;
         }
-        localStorage.removeItem(STORAGE_KEYS.cloudConfig);
-        const resetCfg = { ...DEFAULT_CLOUD_CONFIG };
-        setCloudConfig(resetCfg);
-        setDbDraft(resetCfg);
+        localStorage.removeItem(STORAGE_KEYS.firebaseConfig);
+        setFirebaseConfig(null);
+        setDbDraftText('');
+        dbRef.current = null;
         lastRemoteUpdatedAtRef.current = 0;
         setLastCloudSync('');
-        setCloudStatus('Локален режим (не е свързана база)');
+        setCloudStatus('Локален режим (не е свързан Firebase)');
         setDbSettingsOpen(false);
       };
 
@@ -795,7 +740,7 @@
       const clearAllData = () => {
         if (
           !confirm(
-            'Това ще изтрие всички въведени оценки, домашни, контролни и прикачения PDF архив (включително в свързаната база данни). Продължавате ли?'
+            'Това ще изтрие всички въведени оценки, домашни, контролни и прикачения PDF архив (включително във Firebase). Продължавате ли?'
           )
         ) {
           return;
@@ -938,12 +883,14 @@
                   <button
                     type="button"
                     onClick={() => {
-                      setDbDraft(cloudConfig);
+                      setDbDraftText(
+                        firebaseConfig ? JSON.stringify(firebaseConfig, null, 2) : ''
+                      );
                       setDbSettingsOpen(true);
                     }}
                     className="text-xs text-[#e57373] hover:text-white bg-[#21262d] border border-[#30363d] px-3 py-1.5 rounded-md transition font-medium"
                   >
-                    База данни (JSONBin)
+                    База данни (Firebase)
                   </button>
                   <button
                     type="button"
@@ -970,26 +917,26 @@
             </div>
           </header>
 
-          {/* Модален прозорец за настройка на външна база данни (JSONBin.io) */}
+          {/* Модален прозорец за настройка на Firebase */}
           {role === 'teacher' && dbSettingsOpen && (
             <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
               <form
-                onSubmit={handleSaveDbConfig}
+                onSubmit={handleSaveFirebaseConfig}
                 className="bg-[#161b22] border border-[#30363d] rounded-xl p-6 max-w-2xl w-full space-y-4 shadow-2xl"
               >
                 <div className="flex flex-wrap justify-between items-center gap-2">
                   <div>
                     <h3 className="text-base font-bold text-white">
-                      Външна база данни (JSONBin.io)
+                      Конфигурация на Firebase Realtime Database
                     </h3>
                     <p className="text-xs text-gray-400">
-                      Въведи своя X-Master-Key и вече съществуващ Bin ID или натисни „Създай нов Bin автоматично“.
+                      Постави конфигурационния обект (в JSON формат) от Project Settings -&gt; Your apps във Firebase Console.
                     </p>
                   </div>
-                  {hasBinId(cloudConfig) && (
+                  {isValidFirebaseConfig(firebaseConfig) && (
                     <button
                       type="button"
-                      onClick={handleDisconnectDb}
+                      onClick={handleDisconnectFirebase}
                       className="text-xs text-rose-400 hover:underline"
                     >
                       Прекъсни връзката
@@ -997,57 +944,42 @@
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs text-gray-400 mb-1">X-Master-Key (за запис и създаване на Bin)</label>
-                    <input
-                      type="password"
-                      value={dbDraft.masterKey || ''}
-                      onChange={(e) => setDbDraft((p) => ({ ...p, masterKey: e.target.value }))}
-                      placeholder="$2a$10$..."
-                      className="w-full bg-[#21262d] border border-[#30363d] rounded-lg px-3 py-2 text-xs text-white outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-gray-400 mb-1">Bin ID *</label>
-                    <input
-                      type="text"
-                      value={dbDraft.binId || ''}
-                      onChange={(e) => setDbDraft((p) => ({ ...p, binId: e.target.value }))}
-                      placeholder="напр. 674a1b2c..."
-                      className="w-full bg-[#21262d] border border-[#30363d] rounded-lg px-3 py-2 text-xs text-white outline-none"
-                    />
-                  </div>
+                <div>
+                  <label className="block text-xs text-gray-400 mb-1">
+                    Firebase Config (JSON) *
+                  </label>
+                  <textarea
+                    rows="10"
+                    value={dbDraftText}
+                    onChange={(e) => setDbDraftText(e.target.value)}
+                    placeholder={'{
+  "apiKey": "...",
+  "authDomain": "...",
+  "databaseURL": "https://...-default-rtdb.firebaseio.com",
+  "projectId": "...",
+  "storageBucket": "...",
+  "messagingSenderId": "...",
+  "appId": "..."
+}'}
+                    className="w-full bg-[#0d1117] border border-[#30363d] rounded-lg p-3 text-xs font-mono text-emerald-300 outline-none focus:border-[#e57373]"
+                    required
+                  />
                 </div>
-                <p className="text-[11px] text-gray-400">
-                  Съвет: За да виждат учениците оценките автоматично без да въвеждат ключове, задай своя <code className="text-gray-200">binId</code> в <code className="text-gray-200">DEFAULT_CLOUD_CONFIG</code> в кода и направи Bin-а публичен за четене (или сложи ключ за четене само ако е допустимо).
-                </p>
 
-                <div className="flex flex-wrap justify-between items-center gap-2 pt-2">
+                <div className="flex flex-wrap justify-end gap-2 pt-2">
                   <button
                     type="button"
-                    disabled={creatingBin}
-                    onClick={handleCreateNewBin}
-                    className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#21262d] hover:bg-[#30363d] text-emerald-300 border border-emerald-800/60 disabled:opacity-50"
+                    onClick={() => setDbSettingsOpen(false)}
+                    className="px-4 py-2 rounded-lg text-xs bg-[#21262d] text-gray-300 border border-[#30363d]"
                   >
-                    {creatingBin ? 'Създаване на Bin...' : '+ Създай нов Bin автоматично'}
+                    Затвори
                   </button>
-
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setDbSettingsOpen(false)}
-                      className="px-4 py-2 rounded-lg text-xs bg-[#21262d] text-gray-300 border border-[#30363d]"
-                    >
-                      Затвори
-                    </button>
-                    <button
-                      type="submit"
-                      className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#8b263e] hover:bg-[#a8324e] text-white"
-                    >
-                      Запази и свържи базата
-                    </button>
-                  </div>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#8b263e] hover:bg-[#a8324e] text-white"
+                  >
+                    Запази и свържи Firebase
+                  </button>
                 </div>
               </form>
             </div>
